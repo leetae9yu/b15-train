@@ -47,8 +47,18 @@ def taylor_scores(model, batches):
     return [a + 1e-12 for a in acc]
 
 
-def flat_weights(model):
-    return {k: np.array(v.astype(mx.float32)) for k, v in tree_flatten(model.parameters())}
+class FlatWeights(dict[str, mx.array]):
+    def __init__(self, model):
+        super().__init__(tree_flatten(model.parameters()))
+
+    def __getitem__(self, k):
+        return np.array(super().__getitem__(k).astype(mx.float32))
+
+
+def to_bf16(a):
+    t = mx.array(a).astype(mx.bfloat16)
+    mx.eval(t)
+    return t
 
 
 def run(small, cs, cb, method, data_batches, val_fn, seed):
@@ -58,7 +68,7 @@ def run(small, cs, cb, method, data_batches, val_fn, seed):
         calib = calibration(small, [x for x, _ in data_batches])
     if method == "split":
         scores = taylor_scores(small, data_batches)
-    grown_w, info = grow(flat_weights(small), CONFIGS[cs], CONFIGS[cb], method, seed=seed, calib=calib, scores=scores)
+    grown_w, info = grow(FlatWeights(small), CONFIGS[cs], CONFIGS[cb], method, seed=seed, calib=calib, scores=scores, emit=to_bf16)
     big = build(cb)
     set_weights(big, grown_w)
     return big, grown_w, info, time.time() - t0, val_fn(small), val_fn(big)
@@ -105,7 +115,7 @@ def main():
                                                   lambda m: evaluate(m, val, 2_000_000), a.seed)
     out = os.path.join(ROOT, "ckpt", a.tag, "grown.safetensors")
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    mx.save_safetensors(out, {k: mx.array(v).astype(mx.bfloat16) for k, v in grown_w.items()})
+    mx.save_safetensors(out, grown_w)
     log_jsonl(os.path.join(ROOT, "results", "grow.jsonl"),
               dict(tag=a.tag, method=a.method, small_val=v_small, grown_val=v_big, grow_seconds=secs,
                    info={str(k): v for k, v in info.items()}))

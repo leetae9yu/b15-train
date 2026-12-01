@@ -79,7 +79,7 @@ def correlation_order(A):
 
 
 def ffn_interp(gate, up, down, F_new, h, ridge=1e-2):
-    A = ffn_act(h, gate, up).astype(np.float64)
+    A = ffn_act(h, gate, up).astype(np.float32)
     order = correlation_order(A)
     F = len(order)
     per_gap = np.full(F - 1, (F_new - F) // (F - 1))
@@ -95,15 +95,17 @@ def ffn_interp(gate, up, down, F_new, h, ridge=1e-2):
     G = np.concatenate([gate, np.array(g_new)])
     U = np.concatenate([up, np.array(u_new)])
     X0 = np.concatenate([down.T, np.array(d_new)]).astype(np.float64) * (F / F_new)
-    A_all = ffn_act(h, G, U).astype(np.float64)
-    Y = A @ down.T.astype(np.float64)
-    gram = A_all.T @ A_all
+    A_all = ffn_act(h, G, U).astype(np.float32)
+    Y = A @ down.T.astype(np.float32)
+    del A
+    gram = (A_all.T @ A_all).astype(np.float64)
     lam = ridge * np.trace(gram) / len(gram)
-    X = np.linalg.solve(gram + lam * np.eye(len(gram)), A_all.T @ Y + lam * X0)
+    gram[np.diag_indices_from(gram)] += lam
+    X = np.linalg.solve(gram, (A_all.T @ Y).astype(np.float64) + lam * X0)
     return G.astype(np.float32), U.astype(np.float32), X.T.astype(np.float32), order
 
 
-def grow(w, cs, cb, method, seed=0, eps=1e-2, calib=None, scores=None):
+def grow(w, cs, cb, method, seed=0, eps=1e-2, calib=None, scores=None, emit=lambda a: a):
     rng = np.random.default_rng(seed)
     k = cb["hidden_size"] // cs["hidden_size"]
     assert cb["hidden_size"] == k * cs["hidden_size"]
@@ -112,22 +114,22 @@ def grow(w, cs, cb, method, seed=0, eps=1e-2, calib=None, scores=None):
     assert cb["head_dim"] == cs["head_dim"] and cb["num_hidden_layers"] == cs["num_hidden_layers"]
     F_new = cb["intermediate_size"]
     out = {}
-    for name, raw in w.items():
-        W = raw.astype(np.float32)
-        if name.endswith("embed_tokens.weight"):
-            out[name] = np.concatenate([W] * k, axis=1)
-        elif name == "lm_head.weight":
-            out[name] = read_dup(rng, W, k, eps)
-        elif name.endswith("layernorm.weight") or name == "model.norm.weight":
-            out[name] = np.concatenate([W] * k)
-        elif name.endswith(("q_norm.weight", "k_norm.weight")):
-            out[name] = W
-        elif name.endswith(("q_proj.weight", "k_proj.weight", "v_proj.weight")):
-            out[name] = read_dup(rng, head_dup_rows(W, k), k, eps)
-        elif name.endswith("o_proj.weight"):
-            out[name] = write_dup(read_dup(rng, W, k, eps), k)
-        elif name.endswith(("gate_proj.weight", "up_proj.weight", "down_proj.weight")):
+    for name in list(w.keys()):
+        if name.endswith(("gate_proj.weight", "up_proj.weight", "down_proj.weight")):
             continue
+        W = w[name].astype(np.float32)
+        if name.endswith("embed_tokens.weight"):
+            out[name] = emit(np.concatenate([W] * k, axis=1))
+        elif name == "lm_head.weight":
+            out[name] = emit(read_dup(rng, W, k, eps))
+        elif name.endswith("layernorm.weight") or name == "model.norm.weight":
+            out[name] = emit(np.concatenate([W] * k))
+        elif name.endswith(("q_norm.weight", "k_norm.weight")):
+            out[name] = emit(W)
+        elif name.endswith(("q_proj.weight", "k_proj.weight", "v_proj.weight")):
+            out[name] = emit(read_dup(rng, head_dup_rows(W, k), k, eps))
+        elif name.endswith("o_proj.weight"):
+            out[name] = emit(write_dup(read_dup(rng, W, k, eps), k))
         else:
             raise KeyError(name)
     info = {}
@@ -145,7 +147,7 @@ def grow(w, cs, cb, method, seed=0, eps=1e-2, calib=None, scores=None):
             g, u, d, _ = ffn_interp(gate, up, down, F_new, calib[layer])
         else:
             raise ValueError(method)
-        out[p + "gate_proj.weight"] = read_dup(rng, g, k, eps)
-        out[p + "up_proj.weight"] = read_dup(rng, u, k, eps)
-        out[p + "down_proj.weight"] = write_dup(d, k)
+        out[p + "gate_proj.weight"] = emit(read_dup(rng, g, k, eps))
+        out[p + "up_proj.weight"] = emit(read_dup(rng, u, k, eps))
+        out[p + "down_proj.weight"] = emit(write_dup(d, k))
     return out, info
