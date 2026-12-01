@@ -1,4 +1,5 @@
-import datetime, json, os
+import datetime, json, os, time
+from typing import Any
 import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -44,7 +45,58 @@ def train_flops(cfg, tokens):
     return 6 * matmul_params(cfg) * tokens
 
 
+SHARD_DIR = os.path.join(ROOT, "data", "shards")
+POSITION = os.path.join(ROOT, "data", "position.json")
+
+
+def shard_index() -> dict[str, Any]:
+    path = os.path.join(SHARD_DIR, "index.json")
+    return json.load(open(path)) if os.path.exists(path) else {"shards": []}
+
+
+class ShardedTokens:
+    """Global token stream over data/shards/NNN.bin. index.json lists every shard ever prepared with its
+    global start, including ones the rotator has deleted; reads past the prepared end wait for the rotator."""
+
+    def __init__(self, wait_seconds=60):
+        self.wait_seconds, self.maps = wait_seconds, {}
+
+    def _shards(self):
+        return shard_index()["shards"]
+
+    def __len__(self):
+        s = self._shards()
+        return s[-1]["start"] + s[-1]["len"] if s else 0
+
+    def _map(self, sid):
+        if sid not in self.maps:
+            self.maps[sid] = np.memmap(os.path.join(SHARD_DIR, f"{sid:03d}.bin"), dtype=np.uint16, mode="r")
+        return self.maps[sid]
+
+    def __getitem__(self, sl):
+        start, stop = sl.start, sl.stop
+        while len(self) < stop:
+            print(f"waiting for shard data: need {stop}, have {len(self)}", flush=True)
+            time.sleep(self.wait_seconds)
+        parts = []
+        for s in self._shards():
+            lo, hi = max(start, s["start"]), min(stop, s["start"] + s["len"])
+            if lo < hi:
+                if s.get("deleted"):
+                    raise IndexError(f"tokens {lo}-{hi} are in deleted shard {s['id']}")
+                parts.append(self._map(s["id"])[lo - s["start"]:hi - s["start"]])
+        return np.concatenate(parts)
+
+
+def write_position(pos):
+    tmp = POSITION + ".tmp"
+    json.dump({"pos": int(pos), "time": time.time()}, open(tmp, "w"))
+    os.replace(tmp, POSITION)
+
+
 def tokens(split):
+    if split == "train" and os.path.isdir(SHARD_DIR):
+        return ShardedTokens()
     return np.memmap(os.path.join(ROOT, "data", f"{split}.bin"), dtype=np.uint16, mode="r")
 
 

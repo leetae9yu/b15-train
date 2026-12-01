@@ -1,58 +1,119 @@
-"""Tokenize FineWeb-Edu sample-10BT with the GPT-2 tokenizer into data/train.bin and data/val.bin.
+"""FineWeb-Edu sample-10BT -> GPT-2 token chunks with disk rotation.
 
-Shards are processed in order and deleted after use; data/prep_state.json records finished shards
-so a restart resumes at the next shard (a partly written shard is truncated back first).
-val.bin is the first VAL_TOKENS tokens of whole documents of shard 0; documents never straddle files.
-Stops when train reaches TARGET tokens or free disk would drop below MIN_FREE.
+data/val.bin holds the first 2M tokens of whole documents of parquet 0 (written by the original single-file prep).
+data/shards/NNN.bin are CHUNK-token training chunks; data/shards/index.json lists every chunk ever written with
+its global start (deleted ones stay, flagged) plus the parquet cursor to resume from.
+
+  migrate : split the legacy data/train.bin into chunks in place (truncating from the end, so extra disk is one chunk)
+  rotate  : loop - delete chunks that end before the trainer position (data/position.json), and while fewer than
+            AHEAD tokens are prepared past it, stream the next parquet row groups from the hub (no parquet on disk)
+            and write a new chunk, but only if free disk stays >= MIN_FREE + CKPT_RESERVE afterwards.
 """
-import json, os, shutil, sys
+import json, os, shutil, sys, time
 import numpy as np, pyarrow.parquet as pq, tiktoken
-from huggingface_hub import hf_hub_download
+from common import POSITION, SHARD_DIR, in_blackout, shard_index
 
-TARGET = int(sys.argv[1]) if len(sys.argv) > 1 else 6_000_000_000
-VAL_TOKENS = 2_000_000
-MIN_FREE = 8 * 2**30  # keep >=5GB after a 2GB shard download plus margin
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-STATE = os.path.join(OUT, "prep_state.json")
-os.makedirs(OUT, exist_ok=True)
-enc = tiktoken.get_encoding("gpt2")
-st = json.load(open(STATE)) if os.path.exists(STATE) else {}
-done: list[int] = list(st.get("done", []))
-nt: int = int(st.get("train", 0))
-nv: int = int(st.get("val", 0))
-mode = "r+b" if os.path.exists(f"{OUT}/train.bin") else "wb"
-train = open(f"{OUT}/train.bin", mode)
-train.truncate(nt * 2)
-train.seek(nt * 2)
-for shard in range(14):
-    if shard in done:
-        continue
-    if nt >= TARGET:
-        break
-    if shutil.disk_usage(OUT).free < MIN_FREE:
-        print(f"PREP_STOP_DISK train={nt}", flush=True)
-        break
-    path = hf_hub_download("HuggingFaceFW/fineweb-edu", f"sample/10BT/{shard:03d}_00000.parquet",
-                           repo_type="dataset", cache_dir=os.path.join(OUT, "hf"))
-    pf = pq.ParquetFile(path)
-    val = open(f"{OUT}/val.bin", "wb") if shard == 0 else None
-    for rg in range(pf.num_row_groups):
-        texts = pf.read_row_group(rg, columns=["text"]).column("text").to_pylist()
-        for ids in enc.encode_ordinary_batch(texts, num_threads=4):
-            arr = np.array(ids + [enc.eot_token], dtype=np.uint16)
-            if val is not None and nv < VAL_TOKENS:
-                val.write(arr.tobytes()); nv += len(arr)
-            else:
-                train.write(arr.tobytes()); nt += len(arr)
-        if nt >= TARGET:
-            break
-    if val is not None:
-        val.close()
-    train.flush()
-    os.fsync(train.fileno())
-    shutil.rmtree(os.path.join(OUT, "hf"))
-    done.append(shard)
-    json.dump({"done": done, "train": nt, "val": nv}, open(STATE, "w"))
-    print(f"shard {shard} done train={nt} val={nv} free_gb={shutil.disk_usage(OUT).free/2**30:.1f}", flush=True)
-train.close()
-print(f"PREP_DONE train={nt} val={nv} free_gb={shutil.disk_usage(OUT).free/2**30:.1f}", flush=True)
+CHUNK = 250_000_000
+AHEAD = int(os.environ.get("B15_AHEAD", 500_000_000))
+MIN_FREE = 5 * 2**30
+CKPT_RESERVE = 3 * 2**30
+CHUNK_BYTES = CHUNK * 2
+N_PARQUET = 14
+INDEX = os.path.join(SHARD_DIR, "index.json")
+LOG = os.path.join(os.path.dirname(SHARD_DIR), "..", "logs", "rotate.jsonl")
+
+
+def save_index(idx):
+    tmp = INDEX + ".tmp"
+    json.dump(idx, open(tmp, "w"))
+    os.replace(tmp, INDEX)
+
+
+def log(**kw):
+    kw["time"] = time.time()
+    with open(LOG, "a") as f:
+        f.write(json.dumps(kw) + "\n")
+    print(json.dumps(kw), flush=True)
+
+
+def migrate():
+    legacy = os.path.join(os.path.dirname(SHARD_DIR), "train.bin")
+    st = json.load(open(os.path.join(os.path.dirname(SHARD_DIR), "prep_state.json")))
+    os.makedirs(SHARD_DIR, exist_ok=True)
+    total = os.path.getsize(legacy) // 2
+    starts = list(range(0, total, CHUNK))
+    shards = [dict(id=i, start=s, len=min(CHUNK, total - s)) for i, s in enumerate(starts)]
+    with open(legacy, "r+b") as f:
+        for sh in reversed(shards[1:]):
+            f.seek(sh["start"] * 2)
+            with open(os.path.join(SHARD_DIR, f"{sh['id']:03d}.bin"), "wb") as out:
+                shutil.copyfileobj(f, out, length=64 * 2**20)
+            f.truncate(sh["start"] * 2)
+            f.seek(0)
+    os.rename(legacy, os.path.join(SHARD_DIR, "000.bin"))
+    save_index(dict(shards=shards, cursor=dict(parquet=max(st["done"]) + 1, row_group=0)))
+    log(kind="migrate", chunks=len(shards), tokens=total)
+
+
+def position():
+    return json.load(open(POSITION))["pos"] if os.path.exists(POSITION) else 0
+
+
+def delete_consumed(idx, pos):
+    for sh in idx["shards"]:
+        if not sh.get("deleted") and sh["start"] + sh["len"] <= pos:
+            os.remove(os.path.join(SHARD_DIR, f"{sh['id']:03d}.bin"))
+            sh["deleted"] = True
+            save_index(idx)
+            log(kind="delete", chunk=sh["id"], pos=pos)
+
+
+def write_chunk(idx, enc, fs):
+    cur = idx["cursor"]
+    sid = len(idx["shards"])
+    start = idx["shards"][-1]["start"] + idx["shards"][-1]["len"]
+    tmp = os.path.join(SHARD_DIR, f"{sid:03d}.tmp")
+    n, t0 = 0, time.time()
+    with open(tmp, "wb") as out:
+        while n < CHUNK and cur["parquet"] < N_PARQUET:
+            pf = pq.ParquetFile(fs.open(f"datasets/HuggingFaceFW/fineweb-edu/sample/10BT/{cur['parquet']:03d}_00000.parquet"))
+            while n < CHUNK and cur["row_group"] < pf.num_row_groups:
+                texts = pf.read_row_group(cur["row_group"], columns=["text"]).column("text").to_pylist()
+                for ids in enc.encode_ordinary_batch(texts, num_threads=2):
+                    arr = np.array(ids + [enc.eot_token], dtype=np.uint16)
+                    out.write(arr.tobytes())
+                    n += len(arr)
+                cur["row_group"] += 1
+            if cur["row_group"] >= pf.num_row_groups:
+                cur["parquet"], cur["row_group"] = cur["parquet"] + 1, 0
+    os.rename(tmp, os.path.join(SHARD_DIR, f"{sid:03d}.bin"))
+    idx["shards"].append(dict(id=sid, start=start, len=n))
+    idx["cursor"] = cur
+    save_index(idx)
+    log(kind="chunk", chunk=sid, start=start, len=n, seconds=time.time() - t0,
+        free_gb=shutil.disk_usage(SHARD_DIR).free / 2**30, cursor=dict(cur))
+
+
+def rotate(once=False):
+    from huggingface_hub import HfFileSystem
+    os.nice(10)
+    enc, fs = tiktoken.get_encoding("gpt2"), HfFileSystem()
+    while True:
+        idx = shard_index()
+        pos = position()
+        delete_consumed(idx, pos)
+        end = idx["shards"][-1]["start"] + idx["shards"][-1]["len"]
+        free = shutil.disk_usage(SHARD_DIR).free
+        exhausted = idx["cursor"]["parquet"] >= N_PARQUET
+        if end - pos < AHEAD and not exhausted and not in_blackout():
+            if free - CHUNK_BYTES >= MIN_FREE + CKPT_RESERVE:
+                write_chunk(idx, enc, fs)
+                continue
+            log(kind="wait_disk", free_gb=free / 2**30, ahead=end - pos)
+        if once:
+            return
+        time.sleep(300)
+
+
+if __name__ == "__main__":
+    {"migrate": migrate, "rotate": rotate, "once": lambda: rotate(once=True)}[sys.argv[1]]()
