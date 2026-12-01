@@ -123,10 +123,10 @@ class Trainer:
         self.opt.learning_rate = mx.array(lr)
         self.opt.state["step"] = self.opt.step + 1
         params = dict(tree_flatten(self.model.parameters()))
-        new, unchanged, total = [], 0, 0
+        unchanged, total = 0, 0
         while grads:
             k, g = grads.pop()
-            p = params[k]
+            p = params.pop(k)
             s = subtree(self.opt.state, k)
             g32 = g.astype(mx.float32)
             if self.prec == "fp32":
@@ -143,10 +143,10 @@ class Trainer:
             if measure:
                 unchanged += (q == p).sum().item()
                 total += p.size
-            new.append((k, q))
             mx.eval(q, s, self.master.get(k, q), self.comp.get(k, q))
-            del g, g32
-        self.model.update(tree_unflatten(new))
+            parent, leaf = k.rsplit(".", 1)
+            subtree(self.model, parent)[leaf] = q
+            del g, g32, p, q
         return unchanged / total if measure else None
 
     def _parts(self):
@@ -274,7 +274,9 @@ def main():
 
     last_eval_step = -1
     if step == 0:
-        record("eval", val_loss=evaluate(model, val, a.eval_tokens, a.eval_batch), eval_tokens=a.eval_tokens)
+        record("eval", val_loss=evaluate(model, val, a.eval_tokens, a.eval_batch), eval_tokens=a.eval_tokens,
+               peak_gb=mx.get_peak_memory() / 2**30)
+        mx.reset_peak_memory()
         last_eval_step = 0
     last_save, t_win, tok_win = time.time(), time.time(), 0
     run_start = time.time()
