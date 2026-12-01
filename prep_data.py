@@ -11,7 +11,7 @@ its global start (deleted ones stay, flagged) plus the parquet cursor to resume 
 """
 import json, os, shutil, sys, time
 import numpy as np, pyarrow.parquet as pq, tiktoken
-from common import POSITION, SHARD_DIR, in_blackout, shard_index
+from common import POSITION, SHARD_DIR, gft_busy, shard_index
 
 CHUNK = 250_000_000
 AHEAD = int(os.environ.get("B15_AHEAD", 500_000_000))
@@ -105,7 +105,7 @@ def rotate(once=False):
         end = idx["shards"][-1]["start"] + idx["shards"][-1]["len"]
         free = shutil.disk_usage(SHARD_DIR).free
         exhausted = idx["cursor"]["parquet"] >= N_PARQUET
-        if end - pos < AHEAD and not exhausted and not in_blackout():
+        if end - pos < AHEAD and not exhausted and not gft_busy():
             if free - CHUNK_BYTES >= MIN_FREE + CKPT_RESERVE:
                 write_chunk(idx, enc, fs)
                 continue

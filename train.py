@@ -5,9 +5,10 @@ import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from mlx_lm.models import qwen3
 from mlx_lm.tuner.trainer import grad_checkpoint
-from common import CONFIGS, ROOT, VOCAB, SEQ, ShardedTokens, batch_at, in_blackout, log_jsonl, tokens, train_flops, write_position
+from common import CONFIGS, ROOT, VOCAB, SEQ, ShardedTokens, batch_at, gft_busy, log_jsonl, tokens, train_flops, write_position
 
-EXIT_BLACKOUT = 75
+EXIT_BUSY = 75
+EXIT_DAILY = 76
 MEM_LIMIT = 12 * 2**30
 PRECISIONS = ("fp32", "bf16", "sr", "kahan")
 SAVE_LAYERS_PER_PART = 3
@@ -52,6 +53,21 @@ def evaluate(model, val, n_tokens, batch=8):
         total += loss.item()
         count += y.size
     return total / count
+
+
+def lm_loss(m, x, y, chunk=0):
+    if not chunk:
+        return nn.losses.cross_entropy(m(x).astype(mx.float32), y, reduction="mean")
+    h = m.model(x)
+
+    params = m.lm_head.trainable_parameters()
+    total = 0
+    for i in range(0, y.shape[1], chunk):
+        def head_loss(p, hc, yc=y[:, i:i + chunk]):
+            m.lm_head.update(p)
+            return nn.losses.cross_entropy(m.lm_head(hc).astype(mx.float32), yc, reduction="sum")
+        total = total + mx.checkpoint(head_loss)(params, h[:, i:i + chunk])
+    return total / y.size
 
 
 def make_opt(kind, lr):
@@ -103,11 +119,13 @@ class Trainer:
         self.opt.state = walk(self.opt.state)
 
     def step(self, grads, lr, measure=False):
+        """grads: list of (name, array); consumed and released one tensor at a time to cap peak memory."""
         self.opt.learning_rate = mx.array(lr)
         self.opt.state["step"] = self.opt.step + 1
         params = dict(tree_flatten(self.model.parameters()))
         new, unchanged, total = [], 0, 0
-        for k, g in tree_flatten(grads):
+        while grads:
+            k, g = grads.pop()
             p = params[k]
             s = subtree(self.opt.state, k)
             g32 = g.astype(mx.float32)
@@ -127,6 +145,7 @@ class Trainer:
                 total += p.size
             new.append((k, q))
             mx.eval(q, s, self.master.get(k, q), self.comp.get(k, q))
+            del g, g32
         self.model.update(tree_unflatten(new))
         return unchanged / total if measure else None
 
@@ -197,6 +216,9 @@ def main():
     p.add_argument("--grad-ckpt", action="store_true")
     p.add_argument("--eval-every", type=int, default=20_000_000)
     p.add_argument("--eval-tokens", type=int, default=524_288)
+    p.add_argument("--eval-batch", type=int, default=8)
+    p.add_argument("--max-run-seconds", type=float, default=0, help="save and exit with code 76 after this long, for the daily eval")
+    p.add_argument("--loss-chunk", type=int, default=0, help="sequence chunk for the output layer + loss, recomputed in backward; 0 = whole sequence")
     p.add_argument("--final-eval-tokens", type=int, default=2_000_000)
     p.add_argument("--ckpt-every", type=int, default=1800, help="seconds")
     p.add_argument("--measure-every", type=int, default=0, help="steps between unchanged-weight measurements")
@@ -238,11 +260,10 @@ def main():
     save_meta = lambda: dict(total_steps=total_steps, train_secs=train_secs)
     if a.grad_ckpt:
         grad_checkpoint(model.layers[0])
+    print(json.dumps(dict(kind="init_peak", peak_gb=mx.get_peak_memory() / 2**30, active_gb=mx.get_active_memory() / 2**30)), flush=True)
+    mx.reset_peak_memory()
 
-    def loss_fn(m, x, y):
-        return nn.losses.cross_entropy(m(x).astype(mx.float32), y, reduction="mean")
-
-    vg = nn.value_and_grad(model, loss_fn)
+    vg = nn.value_and_grad(model, lambda m, x, y: lm_loss(m, x, y, a.loss_chunk))
     train, val = tokens("train"), tokens("val")
     flops_at = lambda s: a.flops_offset + train_flops(cfg, s * tok_step)
 
@@ -251,15 +272,19 @@ def main():
         log_jsonl(log, rec)
         print(json.dumps(rec), flush=True)
 
+    last_eval_step = -1
     if step == 0:
-        record("eval", val_loss=evaluate(model, val, a.eval_tokens), eval_tokens=a.eval_tokens)
+        record("eval", val_loss=evaluate(model, val, a.eval_tokens, a.eval_batch), eval_tokens=a.eval_tokens)
+        last_eval_step = 0
     last_save, t_win, tok_win = time.time(), time.time(), 0
+    run_start = time.time()
     eval_steps = max(1, a.eval_every // tok_step)
     while step < total_steps:
-        if in_blackout():
+        busy = gft_busy()
+        if busy or (a.max_run_seconds and time.time() - run_start > a.max_run_seconds):
             trainer.save(resume, step, save_meta())
-            record("blackout_exit")
-            sys.exit(EXIT_BLACKOUT)
+            record("busy_exit" if busy else "daily_exit")
+            sys.exit(EXIT_BUSY if busy else EXIT_DAILY)
         t_step = time.time()
         x, y = batch_at(train, a.start_tok + step * tok_step, a.batch)
         g, loss = None, mx.array(0.0)
@@ -271,7 +296,9 @@ def main():
         if micro < a.batch:
             g = tree_map(lambda t: t * (micro / a.batch), g)
         measure = a.measure_every and (step + 1) % a.measure_every == 0
-        frac = trainer.step(g, lr_at(step), measure=bool(measure))
+        flat_g = tree_flatten(g)
+        del g
+        frac = trainer.step(flat_g, lr_at(step), measure=bool(measure))
         mx.eval(loss)
         step += 1
         tok_win += tok_step
@@ -290,10 +317,13 @@ def main():
             t_win, tok_win = time.time(), 0
         if step % eval_steps == 0 or step == total_steps:
             n = a.final_eval_tokens if step == total_steps else a.eval_tokens
-            record("eval", val_loss=evaluate(model, val, n), eval_tokens=n)
+            record("eval", val_loss=evaluate(model, val, n, a.eval_batch), eval_tokens=n)
+            last_eval_step = step
         if time.time() - last_save > a.ckpt_every:
             trainer.save(resume, step, save_meta())
             last_save = time.time()
+    if last_eval_step != step:
+        record("eval", val_loss=evaluate(model, val, a.final_eval_tokens, a.eval_batch), eval_tokens=a.final_eval_tokens)
     mx.save_safetensors(os.path.join(ck_dir, "final.safetensors"), dict(tree_flatten(model.parameters())))
     record("done", peak_gb=mx.get_peak_memory() / 2**30, micro=micro)
     if os.path.exists(resume):

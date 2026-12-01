@@ -1,4 +1,4 @@
-import datetime, json, os, time
+import json, os, time
 from typing import Any
 import numpy as np
 
@@ -17,21 +17,15 @@ CONFIGS = {
     "p15w": dict(hidden_size=2048, num_hidden_layers=12, intermediate_size=13824, num_attention_heads=32, num_key_value_heads=16, head_dim=64),
 }
 
-KST = datetime.timezone(datetime.timedelta(hours=9))
-BLACKOUT = ((2, 40), (7, 35))
-BLACKOUT_FROM = datetime.date(2026, 12, 1)
+GFT_BUSY = os.path.expanduser("~/.gft-busy")
+GFT_BUSY_STALE = 7 * 3600
 
 
-def in_blackout(now=None):
-    now = now or datetime.datetime.now(KST)
-    t = (now.hour, now.minute)
-    return now.date() >= BLACKOUT_FROM and BLACKOUT[0] <= t < BLACKOUT[1]
-
-
-def seconds_until_blackout_end(now=None):
-    now = now or datetime.datetime.now(KST)
-    end = now.replace(hour=BLACKOUT[1][0], minute=BLACKOUT[1][1], second=0, microsecond=0)
-    return max(0.0, (end - now).total_seconds())
+def gft_busy():
+    try:
+        return time.time() - os.path.getmtime(GFT_BUSY) < GFT_BUSY_STALE
+    except FileNotFoundError:
+        return False
 
 
 def matmul_params(cfg):

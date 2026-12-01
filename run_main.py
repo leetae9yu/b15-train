@@ -1,0 +1,152 @@
+import argparse, json, os, re, subprocess, sys, time
+from typing import Any
+from common import CONFIGS, ROOT, gft_busy, shard_index, train_flops
+
+PY = os.path.join(ROOT, "..", "grow-exp", ".venv", "bin", "python")
+EVAL_PY = os.path.join(ROOT, ".venv-eval", "bin", "python")
+DAY_SECONDS = 68_700
+EXIT_BUSY = 75
+EXIT_DAILY = 76
+DAILY_SECONDS = 86400
+MAX_GUARD_RETRIES = 3
+EVENTS = os.path.join(ROOT, "logs", "main_events.log")
+
+STAGES: list[dict[str, Any]] = [
+    dict(tag="s100", cfg="s100", frac=0.10, lr=6e-4, opt="adamw", prec="fp32", batch=8, micro=8, ckpt=False, warmup=200, eval_batch=8),
+    dict(tag="b300", cfg="b300", frac=0.15, lr=3e-4, opt="adamw", prec="fp32", batch=8, micro=4, ckpt=True, warmup=1000, eval_batch=8),
+    dict(tag="m700", cfg="m700", frac=0.25, lr=3e-4, opt="adafactor", prec=None, batch=8, micro=4, ckpt=True, warmup=1000, eval_batch=4),
+    dict(tag="p15w", cfg="p15w", frac=0.50, lr=2e-4, opt="adafactor", prec=None, batch=4, micro=4, ckpt=True, warmup=1000, eval_batch=2),
+]
+
+
+def wait_not_busy():
+    if gft_busy():
+        event("busy_wait")
+        while gft_busy():
+            time.sleep(30)
+        event("busy_clear")
+
+
+def event(kind, **kw):
+    rec = dict(kind=kind, time=time.strftime("%Y-%m-%d %H:%M:%S"), **kw)
+    with open(EVENTS, "a") as f:
+        f.write("B15EVENT " + json.dumps(rec, ensure_ascii=False) + "\n")
+    print("B15EVENT " + json.dumps(rec), flush=True)
+
+
+def guarded(prefix, cmd, wall):
+    env = dict(os.environ, GUARD_WALL_SECONDS=str(int(wall)))
+    out = subprocess.run([PY, "guard.py", prefix, "--"] + cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    m = re.search(r"GUARD_RESULT=(\S+)", out.stdout)
+    return m.group(1) if m else f"noresult:{out.returncode}", out.stdout[-2000:] + out.stderr[-2000:]
+
+
+def records(tag):
+    path = os.path.join(ROOT, "results", f"{tag}.jsonl")
+    return [json.loads(l) for l in open(path)] if os.path.exists(path) else []
+
+
+def stage_tokens_done(tag):
+    rs = [r for r in records(tag) if r["kind"] in ("train", "eval", "done", "busy_exit", "daily_exit")]
+    return max((r["tokens"] for r in rs), default=0)
+
+
+def run_eval(weights, cfg, meta, limit=None):
+    out = os.path.join(ROOT, "results", "evals.jsonl")
+    res, tail = guarded(os.path.join("logs", "eval"), [EVAL_PY, "eval_lm.py", "--cfg", cfg, "--weights", weights,
+                                                         "--out", out, "--meta", json.dumps(meta)] + (["--limit", str(limit)] if limit else []), 4 * 3600)
+    m = re.search(r"EVAL_DONE (\{.*\})", tail)
+    event("eval", result=res, **(json.loads(m.group(1)) if m else dict(meta, error=tail[-500:])))
+
+
+def drop_inputs(st, prev, ck):
+    if prev is None or not os.path.exists(os.path.join(ck, "state", "manifest.json")) and not os.path.exists(os.path.join(ck, "final.safetensors")):
+        return
+    for path in (os.path.join(ROOT, "ckpt", st["tag"] + "_grow", "grown.safetensors"),
+                 os.path.join(ROOT, "ckpt", prev["tag"], "final.safetensors")):
+        if os.path.exists(path):
+            os.remove(path)
+            event("disk_free_input", stage=st["tag"], removed=os.path.relpath(path, ROOT))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--days", type=float, default=28)
+    p.add_argument("--big-prec", required=True, choices=["fp32", "bf16", "sr", "kahan"])
+    p.add_argument("--eval-limit", type=int, default=None, help="dry runs only: examples per task")
+    a = p.parse_args()
+    os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+    total = a.days * DAY_SECONDS
+    first_live = next(s["start"] for s in shard_index()["shards"] if not s.get("deleted"))
+    tok_offset, flops_offset, prev = first_live, 0.0, None
+    rotator = subprocess.Popen([PY, "prep_data.py", "rotate"], cwd=ROOT,
+                               stdout=open(os.path.join(ROOT, "logs", "rotate.out"), "a"), stderr=subprocess.STDOUT)
+    event("run_start", data_start=first_live, rotator_pid=rotator.pid)
+    for st in STAGES:
+        tag, cfg = st["tag"], st["cfg"]
+        ck = os.path.join(ROOT, "ckpt", tag)
+        final = os.path.join(ck, "final.safetensors")
+        budget = total * st["frac"]
+        if not os.path.exists(final):
+            init = []
+            if prev is not None:
+                grown = os.path.join(ROOT, "ckpt", tag + "_grow", "grown.safetensors")
+                if not os.path.exists(grown):
+                    wait_not_busy()
+                    res, tail = guarded(os.path.join("logs", tag + "_grow"), [
+                        PY, "grow_run.py", "--small-cfg", prev["cfg"], "--big-cfg", cfg, "--method", "interp",
+                        "--tag", tag + "_grow", "--small-weights", os.path.join(ROOT, "ckpt", prev["tag"], "final.safetensors"),
+                        "--calib-start", str(tok_offset)], 3600)
+                    if res != "ok":
+                        event("halt", stage=tag, reason=f"grow {res}", tail=tail[-500:])
+                        sys.exit(1)
+                    g = re.search(r"GROW \S+ small_val=(\S+) grown_val=(\S+)", tail)
+                    event("grow", stage=tag, small_val=g and float(g.group(1)), grown_val=g and float(g.group(2)))
+                init = ["--init", grown]
+            if not os.path.exists(os.path.join(ck, "state", "manifest.json")):
+                event("stage_start", stage=tag, cum_tokens=tok_offset - first_live, budget_seconds=budget)
+            cmd = [PY, "train.py", "--cfg", cfg, "--tag", tag, "--start-tok", str(tok_offset), "--tokens", str(10**11),
+                   "--time-budget", str(budget), "--flops-offset", str(flops_offset), "--lr", str(st["lr"]),
+                   "--opt", st["opt"], "--prec", st["prec"] or a.big_prec, "--batch", str(st["batch"]),
+                   "--micro", str(st["micro"]), "--eval-every", "50000000", "--ckpt-every", "1800",
+                   "--warmup", str(st["warmup"]), "--eval-batch", str(st["eval_batch"]),
+                   "--max-run-seconds", str(DAILY_SECONDS)] + init
+            if st["ckpt"]:
+                cmd.append("--grad-ckpt")
+            retries = 0
+            while True:
+                wait_not_busy()
+                res, tail = guarded(os.path.join("logs", tag), cmd, 30 * 86400)
+                drop_inputs(st, prev, ck)
+                if res == "ok":
+                    break
+                if res == f"exit:{EXIT_BUSY}":
+                    event("busy_pause", stage=tag)
+                    continue
+                if res == f"exit:{EXIT_DAILY}":
+                    wait_not_busy()
+                    state = os.path.join(ck, "state")
+                    run_eval(state, cfg, dict(stage=tag, cum_tokens=tok_offset - first_live + stage_tokens_done(tag), daily=True), a.eval_limit)
+                    continue
+                retries += 1
+                event("retry", stage=tag, result=res, retries=retries, tail=tail[-500:])
+                if retries > MAX_GUARD_RETRIES:
+                    event("halt", stage=tag, reason=f"guard {res} x{retries}")
+                    sys.exit(1)
+        done = [r for r in records(tag) if r["kind"] == "eval"]
+        stage_tok = stage_tokens_done(tag)
+        if not any(r.get("stage_end") for r in done):
+            event("stage_end", stage=tag, stage_tokens=stage_tok, cum_tokens=tok_offset - first_live + stage_tok,
+                  val_loss=done[-1]["val_loss"] if done else None)
+            run_eval(final, cfg, dict(stage=tag, cum_tokens=tok_offset - first_live + stage_tok, stage_end=True), a.eval_limit)
+            with open(os.path.join(ROOT, "results", f"{tag}.jsonl"), "a") as f:
+                f.write(json.dumps(dict(kind="eval", stage_end=True, tokens=stage_tok, val_loss=done[-1]["val_loss"] if done else None)) + "\n")
+        tok_offset += stage_tok
+        flops_offset += train_flops(CONFIGS[cfg], stage_tok)
+        prev = st
+    rotator.terminate()
+    event("done", cum_tokens=tok_offset - first_live)
+
+
+if __name__ == "__main__":
+    main()
