@@ -58,6 +58,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--hf", help="HF repo for a reference model, e.g. EleutherAI/pythia-1.4b")
     p.add_argument("--revision", default="main")
+    p.add_argument("--device", default="mps")
+    p.add_argument("--dtype", default="float16")
     p.add_argument("--cfg")
     p.add_argument("--weights")
     p.add_argument("--limit", type=int, default=None)
@@ -67,7 +69,7 @@ def main():
     t0 = time.time()
     if a.hf:
         model = "hf"
-        model_args = f"pretrained={a.hf},revision={a.revision},dtype=float32,device=cpu"
+        model_args = f"pretrained={a.hf},revision={a.revision},dtype={a.dtype},device={a.device}"
         res = lm_eval.simple_evaluate(model=model, model_args=model_args, tasks=TASKS, num_fewshot=0,
                                       batch_size=8, limit=a.limit)
     else:

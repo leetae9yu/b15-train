@@ -1,15 +1,16 @@
-import argparse, json, math, os, sys, time
+import argparse, json, math, os, shutil, sys, time
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from mlx_lm.models import qwen3
 from mlx_lm.tuner.trainer import grad_checkpoint
-from common import CONFIGS, ROOT, VOCAB, SEQ, batch_at, in_blackout, log_jsonl, tokens, train_flops
+from common import CONFIGS, ROOT, VOCAB, SEQ, ShardedTokens, batch_at, in_blackout, log_jsonl, tokens, train_flops, write_position
 
 EXIT_BLACKOUT = 75
 MEM_LIMIT = 12 * 2**30
 PRECISIONS = ("fp32", "bf16", "sr", "kahan")
+SAVE_LAYERS_PER_PART = 3
 
 
 def cap_memory():
@@ -24,8 +25,17 @@ def build(cfg_name):
 
 
 def load_weights(path):
+    if os.path.isdir(path):
+        w = {}
+        for name in json.load(open(os.path.join(path, "manifest.json")))["parts"]:
+            if name.startswith("p"):
+                w.update({k[2:]: v for k, v in mx.load(os.path.join(path, name + ".safetensors")).items() if k.startswith("p.")})
+        return w
     if path.endswith(".safetensors"):
-        return mx.load(path)
+        w = mx.load(path)
+        if any(k.startswith("p.") for k in w):
+            return {k[2:]: v for k, v in w.items() if k.startswith("p.")}
+        return w
     import numpy as np
     return {k: mx.array(v) for k, v in dict(np.load(path)).items()}
 
@@ -120,23 +130,52 @@ class Trainer:
         self.model.update(tree_unflatten(new))
         return unchanged / total if measure else None
 
-    def save(self, path, step):
-        flat = {"p." + k: v for k, v in tree_flatten(self.model.parameters())}
-        flat.update({"o." + k: v for k, v in tree_flatten(self.opt.state)})
-        flat.update({"m." + k: v for k, v in self.master.items()})
-        flat.update({"c." + k: v for k, v in self.comp.items()})
-        flat["__step"] = mx.array(step)
-        tmp = path + ".tmp.safetensors"
-        mx.save_safetensors(tmp, flat)
-        os.replace(tmp, path)
+    def _parts(self):
+        params = dict(tree_flatten(self.model.parameters()))
+        groups = {}
+        for prefix, src in (("p", params), ("m", self.master), ("c", self.comp)):
+            for k, v in src.items():
+                layer = k.split(".")[2] if k.startswith("model.layers.") else "x"
+                part = f"{prefix}{int(layer) // SAVE_LAYERS_PER_PART if layer != 'x' else 'x'}"
+                groups.setdefault(part, {})[f"{prefix}.{k}"] = v
+        groups["o"] = {"o." + k: v for k, v in tree_flatten(self.opt.state)}
+        return groups
+
+    def save(self, path, step, meta):
+        os.makedirs(path, exist_ok=True)
+        names = []
+        for name, flat in self._parts().items():
+            flat = dict(flat, __step=mx.array(step))
+            tmp = os.path.join(path, name + ".tmp.safetensors")
+            mx.save_safetensors(tmp, flat)
+            os.replace(tmp, os.path.join(path, name + ".safetensors"))
+            names.append(name)
+        manifest = dict(meta, step=step, parts=names)
+        tmp = os.path.join(path, "manifest.json.tmp")
+        json.dump(manifest, open(tmp, "w"))
+        os.replace(tmp, os.path.join(path, "manifest.json"))
 
     def load(self, path):
-        st = mx.load(path)
+        man = json.load(open(os.path.join(path, "manifest.json")))
+        st, steps = {}, {}
+        for name in man["parts"]:
+            part = mx.load(os.path.join(path, name + ".safetensors"))
+            steps[name] = int(part.pop("__step").item())
+            st.update(part)
+        p_steps = {s for n, s in steps.items() if n.startswith("p")}
+        if len(set(steps.values())) > 1:
+            print(f"checkpoint parts disagree {steps}; keeping newest params, resetting optimizer and compensation", flush=True)
+            man["step"] = max(p_steps)
+            st = {k: v for k, v in st.items() if k.startswith("p.")}
         self.model.update(tree_unflatten([(k[2:], v) for k, v in st.items() if k.startswith("p.")]))
-        self.opt.state = tree_unflatten([(k[2:], v) for k, v in st.items() if k.startswith("o.")])
-        self.master = {k[2:]: v for k, v in st.items() if k.startswith("m.")}
-        self.comp = {k[2:]: v for k, v in st.items() if k.startswith("c.")}
-        return int(st["__step"].item())
+        if any(k.startswith("o.") for k in st):
+            self.opt.state = tree_unflatten([(k[2:], v) for k, v in st.items() if k.startswith("o.")])
+        for prefix, target in (("m.", self.master), ("c.", self.comp)):
+            loaded = {k[2:]: v for k, v in st.items() if k.startswith(prefix)}
+            target.update(loaded)
+        if self.prec == "fp32" and not any(k.startswith("m.") for k in st):
+            self.master.update({k: v.astype(mx.float32) for k, v in tree_flatten(self.model.parameters())})
+        return man
 
 
 def main():
@@ -145,7 +184,8 @@ def main():
     p.add_argument("--tag", required=True)
     p.add_argument("--init", default="")
     p.add_argument("--start-tok", type=int, default=0)
-    p.add_argument("--tokens", type=int, required=True)
+    p.add_argument("--tokens", type=int, required=True, help="token budget; with --time-budget only an upper bound")
+    p.add_argument("--time-budget", type=float, default=0, help="training seconds; fixes total steps from measured speed after warmup")
     p.add_argument("--flops-offset", type=float, default=0.0)
     p.add_argument("--lr", type=float, required=True)
     p.add_argument("--min-lr-frac", type=float, default=0.1)
@@ -173,7 +213,7 @@ def main():
     cfg = CONFIGS[a.cfg]
     mx.random.seed(a.seed)
     model = build(a.cfg)
-    resume = os.path.join(ck_dir, "state.safetensors")
+    resume = os.path.join(ck_dir, "state")
     if a.init and not os.path.exists(resume):
         set_weights(model, load_weights(a.init))
     model.set_dtype(mx.bfloat16)
@@ -188,10 +228,14 @@ def main():
         return a.lr * (lo + (1 - lo) * 0.5 * (1 + math.cos(math.pi * min(1.0, prog))))
 
     trainer = Trainer(model, make_opt(a.opt, a.lr), a.prec)
-    step = 0
-    if os.path.exists(resume):
-        step = trainer.load(resume)
-        print(f"resumed at step {step}", flush=True)
+    step, train_secs = 0, 0.0
+    if os.path.exists(os.path.join(resume, "manifest.json")):
+        meta = trainer.load(resume)
+        step, train_secs = int(meta["step"]), float(meta.get("train_secs", 0.0))
+        total_steps = int(meta.get("total_steps", total_steps))
+        print(f"resumed at step {step} total_steps {total_steps}", flush=True)
+    budget_fixed = not a.time_budget or step > a.warmup
+    save_meta = lambda: dict(total_steps=total_steps, train_secs=train_secs)
     if a.grad_ckpt:
         grad_checkpoint(model.layers[0])
 
@@ -213,9 +257,10 @@ def main():
     eval_steps = max(1, a.eval_every // tok_step)
     while step < total_steps:
         if in_blackout():
-            trainer.save(resume, step)
+            trainer.save(resume, step, save_meta())
             record("blackout_exit")
             sys.exit(EXIT_BLACKOUT)
+        t_step = time.time()
         x, y = batch_at(train, a.start_tok + step * tok_step, a.batch)
         g, loss = None, mx.array(0.0)
         for i in range(0, a.batch, micro):
@@ -230,9 +275,16 @@ def main():
         mx.eval(loss)
         step += 1
         tok_win += tok_step
+        train_secs += time.time() - t_step
+        if not budget_fixed and step == a.warmup:
+            total_steps = min(total_steps, int(a.time_budget / (train_secs / step)))
+            budget_fixed = True
+            record("budget", total_steps=total_steps, sec_per_step=train_secs / step)
         if frac is not None:
             record("unchanged", frac_unchanged=frac, lr=lr_at(step))
         if step % 50 == 0:
+            if isinstance(train, ShardedTokens):
+                write_position(a.start_tok + step * tok_step)
             dt = time.time() - t_win
             record("train", train_loss=loss.item(), lr=lr_at(step), tok_s=tok_win / dt, peak_gb=mx.get_peak_memory() / 2**30)
             t_win, tok_win = time.time(), 0
@@ -240,12 +292,12 @@ def main():
             n = a.final_eval_tokens if step == total_steps else a.eval_tokens
             record("eval", val_loss=evaluate(model, val, n), eval_tokens=n)
         if time.time() - last_save > a.ckpt_every:
-            trainer.save(resume, step)
+            trainer.save(resume, step, save_meta())
             last_save = time.time()
     mx.save_safetensors(os.path.join(ck_dir, "final.safetensors"), dict(tree_flatten(model.parameters())))
     record("done", peak_gb=mx.get_peak_memory() / 2**30, micro=micro)
     if os.path.exists(resume):
-        os.remove(resume)
+        shutil.rmtree(resume)
 
 
 if __name__ == "__main__":
