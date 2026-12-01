@@ -16,7 +16,7 @@ from common import POSITION, SHARD_DIR, gft_busy, shard_index
 CHUNK = 250_000_000
 AHEAD = int(os.environ.get("B15_AHEAD", 500_000_000))
 MIN_FREE = 6 * 2**30
-CKPT_RESERVE = 3 * 2**30
+CKPT_RESERVE = 6 * 2**30
 CHUNK_BYTES = CHUNK * 2
 N_PARQUET = 14
 INDEX = os.path.join(SHARD_DIR, "index.json")
