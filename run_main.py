@@ -8,6 +8,10 @@ DAY_SECONDS = 68_700
 EXIT_BUSY = 75
 EXIT_DAILY = 76
 EXIT_STOP = 77
+# Pythia-1.4B checkpoints of the final comparison (steps x 2,097,152 tokens); an eval within
+# TARGET_TOLERANCE of one counts as measured at that point.
+TOKEN_TARGETS = [s * 2_097_152 for s in (256, 512, 1000, 3000)]
+TARGET_TOLERANCE = 0.005
 DAILY_SECONDS = 86400
 MAX_GUARD_RETRIES = 3
 EVENTS = os.path.join(ROOT, "logs", "main_events.log")
@@ -77,6 +81,23 @@ def seconds_to_daily_eval():
         times = [json.loads(l.split(" ", 1)[1])["time"] for l in open(EVENTS) if l.startswith("B15EVENT ")][:1]
     last = time.mktime(time.strptime(times[-1], "%Y-%m-%d %H:%M:%S")) if times else time.time()
     return max(60, DAILY_SECONDS - (time.time() - last))
+
+
+def next_token_target(cum_tokens):
+    """The next Pythia comparison point not yet reached, in cumulative tokens."""
+    return next((t for t in TOKEN_TARGETS if cum_tokens < t * (1 - TARGET_TOLERANCE)), None)
+
+
+def seconds_to_token_target(tag, cum_tokens):
+    """Run time until the next comparison point, from the last measured speed of this stage.
+
+    Without a speed yet the trainer runs half an hour first, so the next launch can aim.
+    """
+    target = next_token_target(cum_tokens)
+    if target is None:
+        return float("inf")
+    rates = [r["tok_s"] for r in records(tag) if r["kind"] == "train" and r.get("tok_s")]
+    return max(60, (target - cum_tokens) / rates[-1]) if rates else 1800
 
 
 def rotator_alive(pid):
@@ -163,7 +184,10 @@ def main():
             retries = 0
             while True:
                 wait_not_busy(tag)
-                res, tail = guarded(os.path.join("logs", tag), cmd + ["--max-run-seconds", str(seconds_to_daily_eval())], 30 * 86400)
+                cum = tok_offset - first_live + stage_tokens_done(tag)
+                target = next_token_target(cum)
+                limit = min(seconds_to_daily_eval(), seconds_to_token_target(tag, cum))
+                res, tail = guarded(os.path.join("logs", tag), cmd + ["--max-run-seconds", str(limit)], 30 * 86400)
                 drop_inputs(st, prev, ck)
                 if res == "ok":
                     break
@@ -173,9 +197,11 @@ def main():
                 if res == f"exit:{EXIT_STOP}":
                     stop_run(tag)
                 if res == f"exit:{EXIT_DAILY}":
-                    wait_not_busy(tag)
-                    state = os.path.join(ck, "state")
-                    run_eval(state, cfg, dict(stage=tag, cum_tokens=tok_offset - first_live + stage_tokens_done(tag), daily=True), a.eval_limit)
+                    cum = tok_offset - first_live + stage_tokens_done(tag)
+                    at_target = target is not None and cum >= target * (1 - TARGET_TOLERANCE)
+                    if at_target or seconds_to_daily_eval() <= 60:
+                        wait_not_busy(tag)
+                        run_eval(os.path.join(ck, "state"), cfg, dict(stage=tag, cum_tokens=cum, daily=not at_target, token_target=target if at_target else None), a.eval_limit)
                     continue
                 retries += 1
                 event("retry", stage=tag, result=res, retries=retries, tail=tail[-500:])

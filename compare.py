@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 TASKS = ["lambada_openai", "piqa", "arc_easy", "winogrande", "sciq"]
 PYTHIA_TOK_PER_STEP = 2_097_152
 PYTHIA_STEPS = [256, 512, 1000, 3000]
+NEAR = 0.1  # our eval counts for a Pythia step when its token count is within this fraction of the step's
 
 
 def load(evals_path, pythia_path):
@@ -27,12 +28,12 @@ def table(ours, pythia):
         tok = s * PYTHIA_TOK_PER_STEP
         p = pythia[str(s)]
         rows.append(f"| {s} | {tok/1e9:.2f}B | Pythia-1.4B | " + " | ".join(f"{p[t]['acc']:.4f}" for t in TASKS) + " |")
-        mine = [r for r in ours if r["cum_tokens"] <= tok]
-        if mine:
-            r = mine[-1]
+        near = min(ours, key=lambda r: abs(r["cum_tokens"] - tok), default=None)
+        if near and abs(near["cum_tokens"] - tok) <= NEAR * tok:
+            r = near
             rows.append(f"| {s} | {r['cum_tokens']/1e9:.2f}B | 우리({r['stage']}) | " + " | ".join(f"{r['scores'][t]['acc']:.4f}" for t in TASKS) + " |")
         else:
-            rows.append(f"| {s} | - | 우리 | " + " | ".join("-" for _ in TASKS) + " |")
+            rows.append(f"| {s} | - | 우리(측정 없음) | " + " | ".join("-" for _ in TASKS) + " |")
     return "\n".join(rows)
 
 
