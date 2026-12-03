@@ -102,16 +102,19 @@ def seconds_to_token_target(tag, cum_tokens):
 
 
 def stale_records():
-    """Stages whose record file says "done" although the run cannot have finished them.
+    """Stages whose record file says "done" or "stage end" although the run cannot have finished them.
 
     A finished stage has no checkpoint left (the trainer removes it) and every stage before it is
-    finished too. Anything else is a leftover, e.g. from a rehearsal: see drop_rehearsal_records.py.
+    finished too; the stage-end marker comes only after "done". Anything else is a leftover,
+    e.g. from a rehearsal: see drop_rehearsal_records.py.
     """
     stale, earlier_unfinished = [], False
     for st in STAGES:
         ck = os.path.join(ROOT, "ckpt", st["tag"])
-        done = any(r["kind"] == "done" for r in records(st["tag"]))
-        if done and (earlier_unfinished or os.path.exists(os.path.join(ck, "state", "manifest.json"))):
+        recs = records(st["tag"])
+        done = any(r["kind"] == "done" for r in recs)
+        if done and (earlier_unfinished or os.path.exists(os.path.join(ck, "state", "manifest.json"))) \
+                or not done and any(r.get("stage_end") for r in recs):
             stale.append(st["tag"])
         earlier_unfinished = earlier_unfinished or not (done or os.path.exists(os.path.join(ck, "final.safetensors")))
     return stale
@@ -157,7 +160,7 @@ def main():
     if stop_requested():
         sys.exit(f"{STOP_FILE} exists: delete it to start the run")
     if stale_records():
-        sys.exit(f"stale 'done' records for {stale_records()}: run drop_rehearsal_records.py first")
+        sys.exit(f"stale done or stage-end records for {stale_records()}: run drop_rehearsal_records.py first")
     run = json.load(open(RUN_STATE)) if os.path.exists(RUN_STATE) else {}
     resumed = "data_start" in run
     if not resumed:
