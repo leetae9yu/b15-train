@@ -44,7 +44,8 @@ def stop_run(stage):
 
 
 def event(kind, **kw):
-    rec = dict(kind=kind, time=time.strftime("%Y-%m-%d %H:%M:%S"), **kw)
+    # An eval record brings its own time field; keyword arguments would collide with it.
+    rec = {"kind": kind, "time": time.strftime("%Y-%m-%d %H:%M:%S"), **kw}
     with open(EVENTS, "a") as f:
         f.write("B15EVENT " + json.dumps(rec, ensure_ascii=False) + "\n")
     print("B15EVENT " + json.dumps(rec), flush=True)
