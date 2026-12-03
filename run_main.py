@@ -101,6 +101,22 @@ def seconds_to_token_target(tag, cum_tokens):
     return max(60, (target - cum_tokens) / rates[-1]) if rates else 1800
 
 
+def stale_records():
+    """Stages whose record file says "done" although the run cannot have finished them.
+
+    A finished stage has no checkpoint left (the trainer removes it) and every stage before it is
+    finished too. Anything else is a leftover, e.g. from a rehearsal: see drop_rehearsal_records.py.
+    """
+    stale, earlier_unfinished = [], False
+    for st in STAGES:
+        ck = os.path.join(ROOT, "ckpt", st["tag"])
+        done = any(r["kind"] == "done" for r in records(st["tag"]))
+        if done and (earlier_unfinished or os.path.exists(os.path.join(ck, "state", "manifest.json"))):
+            stale.append(st["tag"])
+        earlier_unfinished = earlier_unfinished or not (done or os.path.exists(os.path.join(ck, "final.safetensors")))
+    return stale
+
+
 def rotator_alive(pid):
     # The pid survives in run_state.json across reboots, where another process may have taken it.
     if pid is None:
@@ -140,6 +156,8 @@ def main():
     os.makedirs(os.path.dirname(RUN_STATE), exist_ok=True)
     if stop_requested():
         sys.exit(f"{STOP_FILE} exists: delete it to start the run")
+    if stale_records():
+        sys.exit(f"stale 'done' records for {stale_records()}: run drop_rehearsal_records.py first")
     run = json.load(open(RUN_STATE)) if os.path.exists(RUN_STATE) else {}
     resumed = "data_start" in run
     if not resumed:
