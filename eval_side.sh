@@ -1,10 +1,13 @@
 #!/bin/sh
 # Evaluate the newest checkpoint of a stage on the 5 tasks while training keeps running.
-# Usage: eval_side.sh <stage>
+# Usage: eval_side.sh <stage> [dtype:batch ...]   (default bfloat16:2; e.g. bfloat16:2 float32:1)
+# Every dtype is measured on the same snapshot, so bf16 and fp32 scores are directly comparable.
 # Only for stages small enough to fit beside training (s100, b300): the eval runs with batch 2
 # under its own guard with a 4GB floor, so it is killed before the training guard (3GB) can trip.
 cd "$(dirname "$0")" || exit 1
 tag=$1
+shift
+[ $# -gt 0 ] || set -- bfloat16:2
 src=ckpt/$tag/state
 snap=ckpt/eval_snap
 PY=../grow-exp/.venv/bin/python
@@ -33,6 +36,10 @@ before = sum(max((r.get("tokens", 0) for r in recs(t)), default=0) for t in orde
 print(json.dumps(dict(stage=tag, step=step, cum_tokens=before + step * (last["tokens"] // last["step"]), daily=True, side=True)))
 EOF
 )
-GUARD_MIN_AVAIL_GB=4 GUARD_WALL_SECONDS=7200 $PY guard.py logs/eval_side -- .venv-eval/bin/python eval_lm.py \
-  --cfg "$tag" --weights "$snap" --mlx-batch 2 --out results/evals.jsonl --meta "$meta"
+for spec in "$@"; do
+  dtype=${spec%%:*}
+  GUARD_MIN_AVAIL_GB=4 GUARD_WALL_SECONDS=7200 $PY guard.py "logs/eval_side_$dtype" -- .venv-eval/bin/python eval_lm.py \
+    --cfg "$tag" --weights "$snap" --mlx-dtype "$dtype" --mlx-batch "${spec##*:}" --out results/evals.jsonl \
+    --meta "$(printf '%s' "$meta" | sed "s/}\$/, \"mlx_dtype\": \"$dtype\"}/")"
+done
 rm -rf "$snap"
