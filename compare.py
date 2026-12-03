@@ -10,7 +10,7 @@ PYTHIA_STEPS = [256, 512, 1000, 3000]
 
 def load(evals_path, pythia_path):
     ours = [json.loads(l) for l in open(evals_path)]
-    ours = sorted((r for r in ours if "scores" in r and "cum_tokens" in r), key=lambda r: r["cum_tokens"])
+    ours = sorted((r for r in ours if "scores" in r and "cum_tokens" in r and r.get("limit") is None), key=lambda r: r["cum_tokens"])
     pythia = json.load(open(pythia_path))
     return ours, pythia
 

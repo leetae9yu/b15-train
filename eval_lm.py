@@ -64,6 +64,7 @@ def main():
     p.add_argument("--cfg")
     p.add_argument("--weights")
     p.add_argument("--mlx-dtype", default="bfloat16", choices=["bfloat16", "float32"])
+    p.add_argument("--mlx-batch", type=int, default=8, help="sequences per forward; lower it when eval shares memory with training")
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--out", required=True)
     p.add_argument("--meta", default="{}", help="JSON merged into the output record")
@@ -77,12 +78,12 @@ def main():
         res = lm_eval.simple_evaluate(model=model, model_args=model_args, tasks=TASKS, num_fewshot=0,
                                       batch_size=8, limit=a.limit)
     else:
-        res = lm_eval.simple_evaluate(model=MLXLM(a.cfg, a.weights, a.mlx_dtype), tasks=TASKS, num_fewshot=0, limit=a.limit)
+        res = lm_eval.simple_evaluate(model=MLXLM(a.cfg, a.weights, a.mlx_dtype, a.mlx_batch), tasks=TASKS, num_fewshot=0, limit=a.limit)
     scores = {}
     for t in TASKS:
         r = res["results"][t]
         scores[t] = {k.split(",")[0]: v for k, v in r.items() if k.split(",")[0] in ("acc", "perplexity") and "stderr" not in k}
-    rec = dict(json.loads(a.meta), scores=scores, seconds=time.time() - t0, limit=a.limit)
+    rec = dict(json.loads(a.meta), scores=scores, seconds=time.time() - t0, limit=a.limit, time=time.strftime("%Y-%m-%d %H:%M:%S"))
     with open(a.out, "a") as f:
         f.write(json.dumps(rec) + "\n")
     print("EVAL_DONE " + json.dumps(rec), flush=True)

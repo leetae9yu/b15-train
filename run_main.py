@@ -51,6 +51,22 @@ def stage_tokens_done(tag):
     return max((r["tokens"] for r in rs), default=0)
 
 
+def seconds_to_daily_eval():
+    """Wall-clock seconds until the next daily eval is due, counted from the last full eval (or the first event).
+
+    The trainer's own run timer restarts on every gft-busy pause, so it never reaches a day on its own.
+    Evals run beside training by eval_side.sh land in the same evals.jsonl and count too.
+    """
+    times = []
+    evals = os.path.join(ROOT, "results", "evals.jsonl")
+    if os.path.exists(evals):
+        times = [r["time"] for r in map(json.loads, open(evals)) if r.get("limit") is None and "time" in r]
+    if not times and os.path.exists(EVENTS):
+        times = [json.loads(l.split(" ", 1)[1])["time"] for l in open(EVENTS) if l.startswith("B15EVENT ")][:1]
+    last = time.mktime(time.strptime(times[-1], "%Y-%m-%d %H:%M:%S")) if times else time.time()
+    return max(60, DAILY_SECONDS - (time.time() - last))
+
+
 def run_eval(weights, cfg, meta, limit=None):
     out = os.path.join(ROOT, "results", "evals.jsonl")
     res, tail = guarded(os.path.join("logs", "eval"), [EVAL_PY, "eval_lm.py", "--cfg", cfg, "--weights", weights,
@@ -109,14 +125,13 @@ def main():
                    "--time-budget", str(budget), "--flops-offset", str(flops_offset), "--lr", str(st["lr"]),
                    "--opt", st["opt"], "--prec", st["prec"] or a.big_prec, "--batch", str(st["batch"]),
                    "--micro", str(st["micro"]), "--eval-every", "50000000", "--ckpt-every", "1800",
-                   "--warmup", str(st["warmup"]), "--eval-batch", str(st["eval_batch"]),
-                   "--max-run-seconds", str(DAILY_SECONDS)] + init
+                   "--warmup", str(st["warmup"]), "--eval-batch", str(st["eval_batch"])] + init
             if st["ckpt"]:
                 cmd.append("--grad-ckpt")
             retries = 0
             while True:
                 wait_not_busy()
-                res, tail = guarded(os.path.join("logs", tag), cmd, 30 * 86400)
+                res, tail = guarded(os.path.join("logs", tag), cmd + ["--max-run-seconds", str(seconds_to_daily_eval())], 30 * 86400)
                 drop_inputs(st, prev, ck)
                 if res == "ok":
                     break

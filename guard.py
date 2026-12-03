@@ -6,7 +6,8 @@ Writes <log_prefix>.guard.log (1 line/s) and prints GUARD_RESULT=<ok|OOM-guard|e
 import os, signal, subprocess, sys, time
 import psutil
 
-MIN_AVAIL = 3 * 1024**3
+# A side job (an eval next to training) may ask for a higher floor so it dies first; never lower than 3GB.
+MIN_AVAIL = max(3.0, float(os.environ.get("GUARD_MIN_AVAIL_GB", "3"))) * 1024**3
 MAX_SWAP_GROWTH = 1 * 1024**3
 WALL_LIMIT_SECONDS = int(os.environ.get("GUARD_WALL_SECONDS", "600"))
 
