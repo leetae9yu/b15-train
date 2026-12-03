@@ -157,9 +157,12 @@ def main():
         ck = os.path.join(ROOT, "ckpt", tag)
         final = os.path.join(ck, "final.safetensors")
         budget = total * st["frac"]
-        if not os.path.exists(final):
+        # After the next stage starts, this stage's final weights are deleted to free disk, so a
+        # restart recognises a finished stage by its "done" record and a started one by its checkpoint.
+        started = os.path.exists(os.path.join(ck, "state", "manifest.json"))
+        if not os.path.exists(final) and not any(r["kind"] == "done" for r in records(tag)):
             init = []
-            if prev is not None:
+            if prev is not None and not started:
                 grown = os.path.join(ROOT, "ckpt", tag + "_grow", "grown.safetensors")
                 if not os.path.exists(grown):
                     wait_not_busy(tag)
@@ -173,7 +176,7 @@ def main():
                     g = re.search(r"GROW \S+ small_val=(\S+) grown_val=(\S+)", tail)
                     event("grow", stage=tag, small_val=g and float(g.group(1)), grown_val=g and float(g.group(2)))
                 init = ["--init", grown]
-            if not os.path.exists(os.path.join(ck, "state", "manifest.json")):
+            if not started:
                 event("stage_start", stage=tag, cum_tokens=tok_offset - first_live, budget_seconds=budget)
             cmd = [PY, "train.py", "--cfg", cfg, "--tag", tag, "--start-tok", str(tok_offset), "--tokens", str(10**11),
                    "--time-budget", str(budget), "--flops-offset", str(flops_offset), "--lr", str(st["lr"]),
