@@ -69,12 +69,12 @@ def seconds_to_daily_eval():
     return max(60, DAILY_SECONDS - (time.time() - last))
 
 
-def pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except (OSError, TypeError):
+def rotator_alive(pid):
+    # The pid survives in run_state.json across reboots, where another process may have taken it.
+    if pid is None:
         return False
-    return True
+    cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+    return "prep_data.py rotate" in cmd
 
 
 def run_eval(weights, cfg, meta, limit=None):
@@ -114,7 +114,7 @@ def main():
         run["data_start"] = next(s["start"] for s in shard_index()["shards"] if not s.get("deleted"))
     first_live = run["data_start"]
     tok_offset, flops_offset, prev = first_live, 0.0, None
-    if not pid_alive(run.get("rotator_pid")):
+    if not rotator_alive(run.get("rotator_pid")):
         run["rotator_pid"] = subprocess.Popen([PY, "prep_data.py", "rotate"], cwd=ROOT,
                                               stdout=open(os.path.join(ROOT, "logs", "rotate.out"), "a"), stderr=subprocess.STDOUT).pid
     with open(RUN_STATE, "w") as f:
@@ -161,7 +161,7 @@ def main():
                     event("busy_pause", stage=tag)
                     continue
                 if res == f"exit:{EXIT_STOP}":
-                    if pid_alive(run["rotator_pid"]):
+                    if rotator_alive(run["rotator_pid"]):
                         os.kill(run["rotator_pid"], signal.SIGTERM)
                     event("stopped", stage=tag, stage_tokens=stage_tokens_done(tag))
                     sys.exit(0)
@@ -186,7 +186,7 @@ def main():
         tok_offset += stage_tok
         flops_offset += train_flops(CONFIGS[cfg], stage_tok)
         prev = st
-    if pid_alive(run["rotator_pid"]):
+    if rotator_alive(run["rotator_pid"]):
         os.kill(run["rotator_pid"], signal.SIGTERM)
     os.remove(RUN_STATE)
     event("done", cum_tokens=tok_offset - first_live)
