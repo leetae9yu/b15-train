@@ -1,7 +1,7 @@
-data/
-ckpt/
-results/
-logs/
+/data/
+/ckpt/
+/results/
+/logs/
 __pycache__/
 .venv-eval/
 .hf-eval/
