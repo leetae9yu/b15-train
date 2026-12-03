@@ -21,12 +21,22 @@ STAGES: list[dict[str, Any]] = [
 ]
 
 
-def wait_not_busy():
+def wait_not_busy(stage):
     if gft_busy():
         event("busy_wait")
         while gft_busy():
+            if stop_requested():
+                stop_run(stage)
             time.sleep(30)
         event("busy_clear")
+
+
+def stop_run(stage):
+    pid = json.load(open(RUN_STATE)).get("rotator_pid")
+    if rotator_alive(pid):
+        os.kill(pid, signal.SIGTERM)
+    event("stopped", stage=stage, stage_tokens=stage_tokens_done(stage))
+    sys.exit(0)
 
 
 def event(kind, **kw):
@@ -49,7 +59,7 @@ def records(tag):
 
 
 def stage_tokens_done(tag):
-    rs = [r for r in records(tag) if r["kind"] in ("train", "eval", "done", "busy_exit", "daily_exit")]
+    rs = [r for r in records(tag) if r["kind"] in ("train", "eval", "done", "busy_exit", "daily_exit", "stop_exit")]
     return max((r["tokens"] for r in rs), default=0)
 
 
@@ -130,7 +140,7 @@ def main():
             if prev is not None:
                 grown = os.path.join(ROOT, "ckpt", tag + "_grow", "grown.safetensors")
                 if not os.path.exists(grown):
-                    wait_not_busy()
+                    wait_not_busy(tag)
                     res, tail = guarded(os.path.join("logs", tag + "_grow"), [
                         PY, "grow_run.py", "--small-cfg", prev["cfg"], "--big-cfg", cfg, "--method", "interp",
                         "--tag", tag + "_grow", "--small-weights", os.path.join(ROOT, "ckpt", prev["tag"], "final.safetensors"),
@@ -152,7 +162,7 @@ def main():
                 cmd.append("--grad-ckpt")
             retries = 0
             while True:
-                wait_not_busy()
+                wait_not_busy(tag)
                 res, tail = guarded(os.path.join("logs", tag), cmd + ["--max-run-seconds", str(seconds_to_daily_eval())], 30 * 86400)
                 drop_inputs(st, prev, ck)
                 if res == "ok":
@@ -161,12 +171,9 @@ def main():
                     event("busy_pause", stage=tag)
                     continue
                 if res == f"exit:{EXIT_STOP}":
-                    if rotator_alive(run["rotator_pid"]):
-                        os.kill(run["rotator_pid"], signal.SIGTERM)
-                    event("stopped", stage=tag, stage_tokens=stage_tokens_done(tag))
-                    sys.exit(0)
+                    stop_run(tag)
                 if res == f"exit:{EXIT_DAILY}":
-                    wait_not_busy()
+                    wait_not_busy(tag)
                     state = os.path.join(ck, "state")
                     run_eval(state, cfg, dict(stage=tag, cum_tokens=tok_offset - first_live + stage_tokens_done(tag), daily=True), a.eval_limit)
                     continue
