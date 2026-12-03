@@ -1,4 +1,4 @@
-import argparse, json, os, re, subprocess, sys, time
+import argparse, json, os, re, signal, subprocess, sys, time
 from typing import Any
 from common import CONFIGS, ROOT, gft_busy, shard_index, train_flops
 
@@ -10,6 +10,7 @@ EXIT_DAILY = 76
 DAILY_SECONDS = 86400
 MAX_GUARD_RETRIES = 3
 EVENTS = os.path.join(ROOT, "logs", "main_events.log")
+RUN_STATE = os.path.join(ROOT, "ckpt", "run_state.json")
 
 STAGES: list[dict[str, Any]] = [
     dict(tag="s100", cfg="s100", frac=0.10, lr=6e-4, opt="adamw", prec="fp32", batch=8, micro=8, ckpt=False, warmup=200, eval_batch=8),
@@ -67,6 +68,14 @@ def seconds_to_daily_eval():
     return max(60, DAILY_SECONDS - (time.time() - last))
 
 
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except (OSError, TypeError):
+        return False
+    return True
+
+
 def run_eval(weights, cfg, meta, limit=None):
     out = os.path.join(ROOT, "results", "evals.jsonl")
     res, tail = guarded(os.path.join("logs", "eval"), [EVAL_PY, "eval_lm.py", "--cfg", cfg, "--weights", weights,
@@ -93,11 +102,21 @@ def main():
     a = p.parse_args()
     os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
     total = a.days * DAY_SECONDS
-    first_live = next(s["start"] for s in shard_index()["shards"] if not s.get("deleted"))
+    # The data start is fixed at the first launch: consumed shards are deleted, so a restart that
+    # recomputed it from the shard index would shift every later read position.
+    os.makedirs(os.path.dirname(RUN_STATE), exist_ok=True)
+    run = json.load(open(RUN_STATE)) if os.path.exists(RUN_STATE) else {}
+    resumed = "data_start" in run
+    if not resumed:
+        run["data_start"] = next(s["start"] for s in shard_index()["shards"] if not s.get("deleted"))
+    first_live = run["data_start"]
     tok_offset, flops_offset, prev = first_live, 0.0, None
-    rotator = subprocess.Popen([PY, "prep_data.py", "rotate"], cwd=ROOT,
-                               stdout=open(os.path.join(ROOT, "logs", "rotate.out"), "a"), stderr=subprocess.STDOUT)
-    event("run_start", data_start=first_live, rotator_pid=rotator.pid)
+    if not pid_alive(run.get("rotator_pid")):
+        run["rotator_pid"] = subprocess.Popen([PY, "prep_data.py", "rotate"], cwd=ROOT,
+                                              stdout=open(os.path.join(ROOT, "logs", "rotate.out"), "a"), stderr=subprocess.STDOUT).pid
+    with open(RUN_STATE, "w") as f:
+        json.dump(run, f)
+    event("run_start", data_start=first_live, rotator_pid=run["rotator_pid"], resumed=resumed)
     for st in STAGES:
         tag, cfg = st["tag"], st["cfg"]
         ck = os.path.join(ROOT, "ckpt", tag)
@@ -159,7 +178,9 @@ def main():
         tok_offset += stage_tok
         flops_offset += train_flops(CONFIGS[cfg], stage_tok)
         prev = st
-    rotator.terminate()
+    if pid_alive(run["rotator_pid"]):
+        os.kill(run["rotator_pid"], signal.SIGTERM)
+    os.remove(RUN_STATE)
     event("done", cum_tokens=tok_offset - first_live)
 
 
