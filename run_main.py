@@ -1,12 +1,13 @@
 import argparse, json, os, re, signal, subprocess, sys, time
 from typing import Any
-from common import CONFIGS, ROOT, gft_busy, shard_index, train_flops
+from common import CONFIGS, ROOT, STOP_FILE, gft_busy, shard_index, stop_requested, train_flops
 
 PY = os.path.join(ROOT, "..", "grow-exp", ".venv", "bin", "python")
 EVAL_PY = os.path.join(ROOT, ".venv-eval", "bin", "python")
 DAY_SECONDS = 68_700
 EXIT_BUSY = 75
 EXIT_DAILY = 76
+EXIT_STOP = 77
 DAILY_SECONDS = 86400
 MAX_GUARD_RETRIES = 3
 EVENTS = os.path.join(ROOT, "logs", "main_events.log")
@@ -105,6 +106,8 @@ def main():
     # The data start is fixed at the first launch: consumed shards are deleted, so a restart that
     # recomputed it from the shard index would shift every later read position.
     os.makedirs(os.path.dirname(RUN_STATE), exist_ok=True)
+    if stop_requested():
+        sys.exit(f"{STOP_FILE} exists: delete it to start the run")
     run = json.load(open(RUN_STATE)) if os.path.exists(RUN_STATE) else {}
     resumed = "data_start" in run
     if not resumed:
@@ -157,6 +160,11 @@ def main():
                 if res == f"exit:{EXIT_BUSY}":
                     event("busy_pause", stage=tag)
                     continue
+                if res == f"exit:{EXIT_STOP}":
+                    if pid_alive(run["rotator_pid"]):
+                        os.kill(run["rotator_pid"], signal.SIGTERM)
+                    event("stopped", stage=tag, stage_tokens=stage_tokens_done(tag))
+                    sys.exit(0)
                 if res == f"exit:{EXIT_DAILY}":
                     wait_not_busy()
                     state = os.path.join(ck, "state")

@@ -5,10 +5,11 @@ import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from mlx_lm.models import qwen3
 from mlx_lm.tuner.trainer import grad_checkpoint
-from common import CONFIGS, ROOT, VOCAB, SEQ, ShardedTokens, batch_at, gft_busy, log_jsonl, tokens, train_flops, write_position
+from common import CONFIGS, ROOT, VOCAB, SEQ, ShardedTokens, batch_at, gft_busy, log_jsonl, stop_requested, tokens, train_flops, write_position
 
 EXIT_BUSY = 75
 EXIT_DAILY = 76
+EXIT_STOP = 77
 MEM_LIMIT = 12 * 2**30
 PRECISIONS = ("fp32", "bf16", "sr", "kahan")
 SAVE_LAYERS_PER_PART = 3
@@ -282,6 +283,10 @@ def main():
     run_start = time.time()
     eval_steps = max(1, a.eval_every // tok_step)
     while step < total_steps:
+        if stop_requested():
+            trainer.save(resume, step, save_meta())
+            record("stop_exit")
+            sys.exit(EXIT_STOP)
         busy = gft_busy()
         if busy or (a.max_run_seconds and time.time() - run_start > a.max_run_seconds):
             trainer.save(resume, step, save_meta())

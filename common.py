@@ -28,6 +28,14 @@ def gft_busy():
         return False
 
 
+STOP_FILE = os.path.join(ROOT, "ckpt", "STOP")
+
+
+def stop_requested():
+    """`touch ckpt/STOP` asks the run to save a checkpoint and end; delete the file before the next launch."""
+    return os.path.exists(STOP_FILE)
+
+
 def matmul_params(cfg):
     d, L, F = cfg["hidden_size"], cfg["num_hidden_layers"], cfg["intermediate_size"]
     q = cfg["num_attention_heads"] * cfg["head_dim"]
