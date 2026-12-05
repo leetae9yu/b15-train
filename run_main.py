@@ -14,6 +14,9 @@ TOKEN_TARGETS = [s * 2_097_152 for s in (256, 512, 1000, 3000)]
 TARGET_TOLERANCE = 0.005
 DAILY_SECONDS = 86400
 MAX_GUARD_RETRIES = 3
+# Each eval measures both precisions on the same weights: bf16 is what trains, fp32 is what the
+# reference models are measured in, so comparisons use the fp32 scores. (dtype, sequences per forward)
+EVAL_PRECISIONS = (("bfloat16", 8), ("float32", 2))
 EVENTS = os.path.join(ROOT, "logs", "main_events.log")
 RUN_STATE = os.path.join(ROOT, "ckpt", "run_state.json")
 
@@ -134,10 +137,13 @@ def rotator_alive(pid):
 
 def run_eval(weights, cfg, meta, limit=None):
     out = os.path.join(ROOT, "results", "evals.jsonl")
-    res, tail = guarded(os.path.join("logs", "eval"), [EVAL_PY, "eval_lm.py", "--cfg", cfg, "--weights", weights,
-                                                         "--out", out, "--meta", json.dumps(meta)] + (["--limit", str(limit)] if limit else []), 4 * 3600)
-    m = re.search(r"EVAL_DONE (\{.*\})", tail)
-    event("eval", result=res, **(json.loads(m.group(1)) if m else dict(meta, error=tail[-500:])))
+    for dtype, batch in EVAL_PRECISIONS:
+        tagged = dict(meta, mlx_dtype=dtype)
+        res, tail = guarded(os.path.join("logs", "eval"), [EVAL_PY, "eval_lm.py", "--cfg", cfg, "--weights", weights,
+                                                             "--mlx-dtype", dtype, "--mlx-batch", str(batch),
+                                                             "--out", out, "--meta", json.dumps(tagged)] + (["--limit", str(limit)] if limit else []), 4 * 3600)
+        m = re.search(r"EVAL_DONE (\{.*\})", tail)
+        event("eval", result=res, **(json.loads(m.group(1)) if m else dict(tagged, error=tail[-500:])))
 
 
 def drop_inputs(st, prev, ck):
