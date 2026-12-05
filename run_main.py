@@ -64,8 +64,12 @@ def records(tag):
 
 
 def stage_tokens_done(tag):
+    """Tokens the stage has trained on, from its newest record.
+
+    Not the largest: a restart from an older checkpoint leaves records of steps that were lost.
+    """
     rs = [r for r in records(tag) if r["kind"] in ("train", "eval", "done", "busy_exit", "daily_exit", "stop_exit")]
-    return max((r["tokens"] for r in rs), default=0)
+    return rs[-1]["tokens"] if rs else 0
 
 
 def seconds_to_daily_eval():

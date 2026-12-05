@@ -5,8 +5,15 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 recs = [json.loads(l) for l in open("results/s100.jsonl")]
-train = [r for r in recs if r["kind"] == "train"]
-val = [r for r in recs if r["kind"] == "eval" and "val_loss" in r and r.get("step") is not None]
+
+
+def latest_per_step(rs):
+    """A restart from an older checkpoint logs some steps twice; the later record is the run that continued."""
+    return sorted({r["step"]: r for r in rs}.values(), key=lambda r: r["step"])
+
+
+train = latest_per_step(r for r in recs if r["kind"] == "train")
+val = latest_per_step(r for r in recs if r["kind"] == "eval" and "val_loss" in r and r.get("step") is not None)
 with open("report/data/s100_val_loss.json", "w") as f:
     json.dump([dict(step=r["step"], tokens=r["tokens"], val_loss=round(r["val_loss"], 4)) for r in val], f, indent=1)
 window = 20
