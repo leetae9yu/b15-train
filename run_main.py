@@ -22,7 +22,9 @@ RUN_STATE = os.path.join(ROOT, "ckpt", "run_state.json")
 
 STAGES: list[dict[str, Any]] = [
     dict(tag="s100", cfg="s100", frac=0.10, lr=6e-4, opt="adamw", prec="fp32", batch=8, micro=8, ckpt=False, warmup=200, eval_batch=8),
-    dict(tag="b300", cfg="b300", frac=0.15, lr=3e-4, opt="adamw", prec="fp32", batch=8, micro=4, ckpt=True, warmup=1000, eval_batch=8),
+    # 3e-4 right after the grow pushed the 200-step loss from 3.68 to 4.2-4.5; resumed at step 1908 with 1e-4.
+    dict(tag="b300", cfg="b300", frac=0.15, lr=1e-4, opt="adamw", prec="fp32", batch=8, micro=4, ckpt=True, warmup=1000, eval_batch=8,
+         rewarm="1908:200"),
     dict(tag="m700", cfg="m700", frac=0.25, lr=3e-4, opt="adafactor", prec=None, batch=8, micro=4, ckpt=True, warmup=1000, eval_batch=4),
     dict(tag="p15w", cfg="p15w", frac=0.50, lr=2e-4, opt="adafactor", prec=None, batch=4, micro=4, ckpt=True, warmup=1000, eval_batch=2),
 ]
@@ -214,6 +216,8 @@ def main():
                    "--opt", st["opt"], "--prec", st["prec"] or a.big_prec, "--batch", str(st["batch"]),
                    "--micro", str(st["micro"]), "--eval-every", "50000000", "--ckpt-every", "1800",
                    "--warmup", str(st["warmup"]), "--eval-batch", str(st["eval_batch"])] + init
+            if st.get("rewarm"):
+                cmd += ["--rewarm", st["rewarm"]]
             if st["ckpt"]:
                 cmd.append("--grad-ckpt")
             retries = 0
