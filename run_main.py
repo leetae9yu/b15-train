@@ -150,8 +150,17 @@ def run_eval(weights, cfg, meta, limit=None):
         event("eval", result=res, **(json.loads(m.group(1)) if m else dict(tagged, error=tail[-500:])))
 
 
+def grown_stage_proven(st, prev):
+    """Until the grown stage beats the previous stage's last val loss, its inputs are the only way back."""
+    prev_vals = [r["val_loss"] for r in records(prev["tag"]) if r["kind"] == "eval" and r.get("val_loss") is not None]
+    vals = [r["val_loss"] for r in records(st["tag"]) if r["kind"] == "eval" and r.get("step", 0) > 0 and r.get("val_loss") is not None]
+    return bool(prev_vals and vals and min(vals) < prev_vals[-1])
+
+
 def drop_inputs(st, prev, ck):
     if prev is None or not os.path.exists(os.path.join(ck, "state", "manifest.json")) and not os.path.exists(os.path.join(ck, "final.safetensors")):
+        return
+    if not grown_stage_proven(st, prev):
         return
     for path in (os.path.join(ROOT, "ckpt", st["tag"] + "_grow", "grown.safetensors"),
                  os.path.join(ROOT, "ckpt", prev["tag"], "final.safetensors")):
