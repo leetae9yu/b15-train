@@ -1,4 +1,4 @@
-import argparse, json, math, os, shutil, sys, time
+import argparse, collections, json, math, os, shutil, sys, time
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
@@ -10,6 +10,7 @@ from common import CONFIGS, ROOT, VOCAB, SEQ, ShardedTokens, batch_at, gft_busy,
 EXIT_BUSY = 75
 EXIT_DAILY = 76
 EXIT_STOP = 77
+EXIT_SPIKE = 78
 MEM_LIMIT = 12 * 2**30
 PRECISIONS = ("fp32", "bf16", "sr", "kahan")
 SAVE_LAYERS_PER_PART = 3
@@ -210,6 +211,7 @@ def main():
     p.add_argument("--lr", type=float, required=True)
     p.add_argument("--min-lr-frac", type=float, default=0.1)
     p.add_argument("--warmup", type=int, default=200)
+    p.add_argument("--spike-guard", type=float, default=0, help="during warmup, stop when the 200-step mean loss rises this far above the first 200 steps")
     p.add_argument("--rewarm", default="", help="START:STEPS ramps the learning rate up again from step START, e.g. after a mid-stage lr change")
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--micro", type=int, default=0, help="micro batch; batch/micro accumulation steps")
@@ -257,14 +259,16 @@ def main():
         return lr
 
     trainer = Trainer(model, make_opt(a.opt, a.lr), a.prec)
-    step, train_secs = 0, 0.0
+    step, train_secs, spike_base = 0, 0.0, None
     if os.path.exists(os.path.join(resume, "manifest.json")):
         meta = trainer.load(resume)
         step, train_secs = int(meta["step"]), float(meta.get("train_secs", 0.0))
         total_steps = int(meta.get("total_steps", total_steps))
+        spike_base = meta.get("spike_base")
         print(f"resumed at step {step} total_steps {total_steps}", flush=True)
     budget_fixed = not a.time_budget or step > a.warmup
-    save_meta = lambda: dict(total_steps=total_steps, train_secs=train_secs)
+    save_meta = lambda: dict(total_steps=total_steps, train_secs=train_secs, spike_base=spike_base)
+    recent_losses = collections.deque(maxlen=4)
     if a.grad_ckpt:
         grad_checkpoint(model.layers[0])
     print(json.dumps(dict(kind="init_peak", peak_gb=mx.get_peak_memory() / 2**30, active_gb=mx.get_active_memory() / 2**30)), flush=True)
@@ -328,6 +332,15 @@ def main():
             dt = time.time() - t_win
             record("train", train_loss=loss.item(), lr=lr_at(step), tok_s=tok_win / dt, peak_gb=mx.get_peak_memory() / 2**30)
             t_win, tok_win = time.time(), 0
+            recent_losses.append(loss.item())
+            if a.spike_guard and step <= a.warmup and len(recent_losses) == recent_losses.maxlen:
+                mean = sum(recent_losses) / len(recent_losses)
+                if spike_base is None:
+                    spike_base = mean
+                elif mean > spike_base + a.spike_guard:
+                    trainer.save(resume, step, save_meta())
+                    record("spike", base=spike_base, mean=mean, lr=lr_at(step))
+                    sys.exit(EXIT_SPIKE)
         if step % eval_steps == 0 or step == total_steps:
             n = a.final_eval_tokens if step == total_steps else a.eval_tokens
             record("eval", val_loss=evaluate(model, val, n, a.eval_batch), eval_tokens=n)

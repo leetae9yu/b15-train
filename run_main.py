@@ -8,6 +8,8 @@ DAY_SECONDS = 68_700
 EXIT_BUSY = 75
 EXIT_DAILY = 76
 EXIT_STOP = 77
+EXIT_SPIKE = 78
+SPIKE_GUARD = 0.1
 # Pythia-1.4B checkpoints of the final comparison (steps x 2,097,152 tokens); an eval within
 # TARGET_TOLERANCE of one counts as measured at that point.
 TOKEN_TARGETS = [s * 2_097_152 for s in (256, 512, 1000, 3000)]
@@ -218,6 +220,8 @@ def main():
                    "--warmup", str(st["warmup"]), "--eval-batch", str(st["eval_batch"])] + init
             if st.get("rewarm"):
                 cmd += ["--rewarm", st["rewarm"]]
+            if prev is not None:
+                cmd += ["--spike-guard", str(SPIKE_GUARD)]
             if st["ckpt"]:
                 cmd.append("--grad-ckpt")
             retries = 0
@@ -234,6 +238,10 @@ def main():
                     event("busy_pause", stage=tag)
                     continue
                 if res == f"exit:{EXIT_STOP}":
+                    stop_run(tag)
+                if res == f"exit:{EXIT_SPIKE}":
+                    spike = [r for r in records(tag) if r["kind"] == "spike"][-1]
+                    event("spike_halt", stage=tag, step=spike["step"], base=spike["base"], mean=spike["mean"], lr=spike["lr"])
                     stop_run(tag)
                 if res == f"exit:{EXIT_DAILY}":
                     cum = tok_offset - first_live + stage_tokens_done(tag)
