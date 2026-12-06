@@ -61,20 +61,20 @@ def to_bf16(a):
     return t
 
 
-def run(small, cs, cb, method, data_batches, val_fn, seed):
+def run(small, cs, cb, method, data_batches, val_fn, seed, eps):
     calib = scores = None
     t0 = time.time()
     if method == "interp":
         calib = calibration(small, [x for x, _ in data_batches])
     if method == "split":
         scores = taylor_scores(small, data_batches)
-    grown_w, info = grow(FlatWeights(small), CONFIGS[cs], CONFIGS[cb], method, seed=seed, calib=calib, scores=scores, emit=to_bf16)
+    grown_w, info = grow(FlatWeights(small), CONFIGS[cs], CONFIGS[cb], method, seed=seed, eps=eps, calib=calib, scores=scores, emit=to_bf16)
     big = build(cb)
     set_weights(big, grown_w)
     return big, grown_w, info, time.time() - t0, val_fn(small), val_fn(big)
 
 
-def self_test():
+def self_test(eps):
     mx.random.seed(0)
     rng = np.random.default_rng(0)
     rand = lambda: (rng.integers(0, 50257, (4, SEQ)), rng.integers(0, 50257, (4, SEQ)))
@@ -84,12 +84,12 @@ def self_test():
         mx.eval(small.parameters())
         ref = small(probe).astype(mx.float32)
         for method in ("clone", "interp", "split"):
-            big, _, info, _, _, _ = run(small, cs, cb, method, [rand() for _ in range(2)], lambda m: 0.0, 0)
+            big, _, info, _, _, _ = run(small, cs, cb, method, [rand() for _ in range(2)], lambda m: 0.0, 0, eps)
             out = big(probe).astype(mx.float32)
             err = mx.abs(out - ref).max().item()
             lsm = lambda z: z - mx.logsumexp(z, axis=-1, keepdims=True)
             kl = (mx.softmax(ref, -1) * (lsm(ref) - lsm(out))).sum(-1).mean().item()
-            print(f"SELFTEST {cs}->{cb} {method} max_logit_err={err:.2e} kl={kl:.2e} info={info.get(0, '')}", flush=True)
+            print(f"SELFTEST eps={eps} {cs}->{cb} {method} max_logit_err={err:.2e} kl={kl:.2e} info={info.get(0, '')}", flush=True)
 
 
 def main():
@@ -103,16 +103,17 @@ def main():
     p.add_argument("--calib-start", type=int, default=0)
     p.add_argument("--calib-batches", type=int, default=2)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--eps", type=float, default=1e-2, help="zero-sum noise across copies, relative to each weight's std; breaks copy symmetry")
     a = p.parse_args()
     cap_memory()
     if a.self_test:
-        return self_test()
+        return self_test(a.eps)
     train, val = tokens("train"), tokens("val")
     small = build(a.small_cfg)
     set_weights(small, load_weights(a.small_weights))
     batches = [batch_at(train, a.calib_start + i * 8 * (SEQ + 1), 8) for i in range(a.calib_batches)]
     _, grown_w, info, secs, v_small, v_big = run(small, a.small_cfg, a.big_cfg, a.method, batches,
-                                                  lambda m: evaluate(m, val, 2_000_000), a.seed)
+                                                  lambda m: evaluate(m, val, 2_000_000), a.seed, a.eps)
     out = os.path.join(ROOT, "ckpt", a.tag, "grown.safetensors")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     mx.save_safetensors(out, grown_w)

@@ -10,6 +10,8 @@ EXIT_DAILY = 76
 EXIT_STOP = 77
 EXIT_SPIKE = 78
 SPIKE_GUARD = 0.1
+# 1e-2 left the copied halves of b300 within 3-7% of each other after 1,908 steps.
+GROW_EPS = 0.2
 # Pythia-1.4B checkpoints of the final comparison (steps x 2,097,152 tokens); an eval within
 # TARGET_TOLERANCE of one counts as measured at that point.
 TOKEN_TARGETS = [s * 2_097_152 for s in (256, 512, 1000, 3000)]
@@ -24,12 +26,20 @@ RUN_STATE = os.path.join(ROOT, "ckpt", "run_state.json")
 
 STAGES: list[dict[str, Any]] = [
     dict(tag="s100", cfg="s100", frac=0.10, lr=6e-4, opt="adamw", prec="fp32", batch=8, micro=8, ckpt=False, warmup=200, eval_batch=8),
-    # 3e-4 right after the grow pushed the 200-step loss from 3.68 to 4.2-4.5; resumed at step 1908 with 1e-4.
-    dict(tag="b300", cfg="b300", frac=0.15, lr=1e-4, opt="adamw", prec="fp32", batch=8, micro=4, ckpt=True, warmup=1000, eval_batch=8,
-         rewarm="1908:200"),
+    dict(tag="b300", cfg="b300", frac=0.15, lr=3e-4, opt="adamw", prec="fp32", batch=8, micro=4, ckpt=True, warmup=1000, eval_batch=8),
     dict(tag="m700", cfg="m700", frac=0.25, lr=3e-4, opt="adafactor", prec=None, batch=8, micro=4, ckpt=True, warmup=1000, eval_batch=4),
     dict(tag="p15w", cfg="p15w", frac=0.50, lr=2e-4, opt="adafactor", prec=None, batch=4, micro=4, ckpt=True, warmup=1000, eval_batch=2),
 ]
+# A grown stage starts from weights that already sit in a narrow minimum: at the previous stage's
+# full peak lr, b300 forgot the 100M solution within 1,000 steps (val 3.67 -> 4.35).
+GROWN_LR_FRACTION = 1 / 3
+
+
+def stage_lr(index):
+    lr = STAGES[0]["lr"]
+    for st in STAGES[1:index + 1]:
+        lr = min(st["lr"], lr * GROWN_LR_FRACTION)
+    return lr
 
 
 def wait_not_busy(stage):
@@ -213,7 +223,7 @@ def main():
                     res, tail = guarded(os.path.join("logs", tag + "_grow"), [
                         PY, "grow_run.py", "--small-cfg", prev["cfg"], "--big-cfg", cfg, "--method", "interp",
                         "--tag", tag + "_grow", "--small-weights", os.path.join(ROOT, "ckpt", prev["tag"], "final.safetensors"),
-                        "--calib-start", str(tok_offset)], 3600)
+                        "--calib-start", str(tok_offset), "--eps", str(GROW_EPS)], 3600)
                     if res != "ok":
                         event("halt", stage=tag, reason=f"grow {res}", tail=tail[-500:])
                         sys.exit(1)
@@ -223,12 +233,10 @@ def main():
             if not started:
                 event("stage_start", stage=tag, cum_tokens=tok_offset - first_live, budget_seconds=budget)
             cmd = [PY, "train.py", "--cfg", cfg, "--tag", tag, "--start-tok", str(tok_offset), "--tokens", str(10**11),
-                   "--time-budget", str(budget), "--flops-offset", str(flops_offset), "--lr", str(st["lr"]),
+                   "--time-budget", str(budget), "--flops-offset", str(flops_offset), "--lr", str(stage_lr(STAGES.index(st))),
                    "--opt", st["opt"], "--prec", st["prec"] or a.big_prec, "--batch", str(st["batch"]),
                    "--micro", str(st["micro"]), "--eval-every", "50000000", "--ckpt-every", "1800",
                    "--warmup", str(st["warmup"]), "--eval-batch", str(st["eval_batch"])] + init
-            if st.get("rewarm"):
-                cmd += ["--rewarm", st["rewarm"]]
             if prev is not None:
                 cmd += ["--spike-guard", str(SPIKE_GUARD)]
             if st["ckpt"]:

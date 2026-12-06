@@ -212,7 +212,6 @@ def main():
     p.add_argument("--min-lr-frac", type=float, default=0.1)
     p.add_argument("--warmup", type=int, default=200)
     p.add_argument("--spike-guard", type=float, default=0, help="during warmup, stop when the 200-step mean loss rises this far above the first 200 steps")
-    p.add_argument("--rewarm", default="", help="START:STEPS ramps the learning rate up again from step START, e.g. after a mid-stage lr change")
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--micro", type=int, default=0, help="micro batch; batch/micro accumulation steps")
     p.add_argument("--opt", default="adamw", choices=["adamw", "adafactor", "lion"])
@@ -251,12 +250,7 @@ def main():
             return a.lr * (step + 1) / a.warmup
         prog = (step - a.warmup) / max(1, total_steps - a.warmup)
         lo = a.min_lr_frac
-        lr = a.lr * (lo + (1 - lo) * 0.5 * (1 + math.cos(math.pi * min(1.0, prog))))
-        if a.rewarm:
-            start, steps = map(int, a.rewarm.split(":"))
-            if start <= step < start + steps:
-                lr *= (step - start + 1) / steps
-        return lr
+        return a.lr * (lo + (1 - lo) * 0.5 * (1 + math.cos(math.pi * min(1.0, prog))))
 
     trainer = Trainer(model, make_opt(a.opt, a.lr), a.prec)
     step, train_secs, spike_base = 0, 0.0, None
