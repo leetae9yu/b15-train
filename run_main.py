@@ -1,4 +1,4 @@
-import argparse, json, os, re, signal, subprocess, sys, time
+import argparse, hashlib, json, os, re, signal, subprocess, sys, time
 from typing import Any
 from common import CONFIGS, ROOT, STOP_FILE, gft_busy, shard_index, stop_requested, train_flops
 
@@ -167,6 +167,21 @@ def grown_stage_proven(st, prev):
     return bool(prev_vals and vals and min(vals) < prev_vals[-1])
 
 
+def archived(path):
+    """The server wrote <file>.archived.json after checking the gdrive copy; the file still matches it."""
+    marker = path.replace(".safetensors", ".archived.json")
+    if not os.path.exists(marker):
+        return False
+    m = json.load(open(marker))
+    if os.path.getsize(path) != m["bytes"]:
+        return False
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest() == m["sha256"]
+
+
 def drop_inputs(st, prev, ck):
     if prev is None or not os.path.exists(os.path.join(ck, "state", "manifest.json")) and not os.path.exists(os.path.join(ck, "final.safetensors")):
         return
@@ -174,7 +189,7 @@ def drop_inputs(st, prev, ck):
         return
     for path in (os.path.join(ROOT, "ckpt", st["tag"] + "_grow", "grown.safetensors"),
                  os.path.join(ROOT, "ckpt", prev["tag"], "final.safetensors")):
-        if os.path.exists(path):
+        if os.path.exists(path) and (not path.endswith("final.safetensors") or archived(path)):
             os.remove(path)
             event("disk_free_input", stage=st["tag"], removed=os.path.relpath(path, ROOT))
 
